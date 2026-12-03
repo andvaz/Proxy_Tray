@@ -1,0 +1,15 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+venv/
+.venv/
+
+# IDE
+.idea/
+.vscode/
+
+# Служебные файлы, которые скрипт создаёт во временной папке
+# (тут они не появятся, но на всякий случай)
+proxy_tray_*.ico
+proxy_tray_about.png
