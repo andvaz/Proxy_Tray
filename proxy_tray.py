@@ -24,9 +24,12 @@ KEY = r"Software\Microsoft\Windows\CurrentVersion\Internet Settings"
 
 # === ОБНОВЛЕНИЯ: укажите свой репозиторий ===
 GITHUB_RAW_URL = (
-    "https://raw.githubusercontent.com/AndreyVazanov/Proxy_Tray/"
+    "https://raw.githubusercontent.com/andvaz/Proxy_Tray"
     "main/proxy_tray.py"
 )
+
+# Настройки самой программы (переживают самообновление файла)
+UPDATE_PROXY_REGKEY = r"Software\ProxyTray"
 
 WM_APP_TRAY = 0x8000
 WM_NULL = 0x0000
@@ -56,7 +59,7 @@ user32.DefWindowProcW.argtypes = (
 )
 
 TIP = "Proxy Tray: клик — вкл/выкл, правый клик — меню"
-VERSION = "1.1"
+VERSION = "1.2"
 AUTHOR = "Andrey Vazanov"
 ABOUT_TEXT = (
     "Небольшая утилита для быстрого включения и выключения "
@@ -138,6 +141,23 @@ def write_proxy(host, port, enabled):
         winreg.SetValueEx(k, "ProxyServer", 0, winreg.REG_SZ, f"{host}:{port}")
         winreg.SetValueEx(k, "ProxyEnable", 0, winreg.REG_DWORD, enabled)
     refresh()
+
+
+def read_update_proxy():
+    try:
+        with winreg.OpenKey(
+            winreg.HKEY_CURRENT_USER, UPDATE_PROXY_REGKEY
+        ) as k:
+            return winreg.QueryValueEx(k, "UpdateProxy")[0]
+    except OSError:
+        return ""
+
+
+def write_update_proxy(value):
+    with winreg.CreateKey(
+        winreg.HKEY_CURRENT_USER, UPDATE_PROXY_REGKEY
+    ) as k:
+        winreg.SetValueEx(k, "UpdateProxy", 0, winreg.REG_SZ, value)
 
 
 def run_dialog(build_ui):
@@ -270,11 +290,19 @@ def version_tuple(v):
         return (0,)
 
 
-def fetch_remote_script():
+def fetch_remote_script(proxy=""):
+    """Скачивает файл с GitHub. Прокси задаётся явно и не зависит
+    от системных настроек: пустая строка — прямое соединение."""
+    if proxy:
+        url = proxy if "://" in proxy else "http://" + proxy
+        handler = urllib.request.ProxyHandler({"http": url, "https": url})
+    else:
+        handler = urllib.request.ProxyHandler({})
+    opener = urllib.request.build_opener(handler)
     req = urllib.request.Request(
         GITHUB_RAW_URL, headers={"User-Agent": "ProxyTray-Updater"}
     )
-    with urllib.request.urlopen(req, timeout=10) as r:
+    with opener.open(req, timeout=10) as r:
         return r.read().decode("utf-8")
 
 
@@ -298,23 +326,67 @@ def do_update(new_text):
 
 
 def show_update_check():
-    """Проверяет версию на GitHub и предлагает обновиться."""
-    status = {"text": None, "remote": None, "error": None}
-
-    def fetch():
-        try:
-            status["text"] = fetch_remote_script()
-            status["remote"] = parse_version(status["text"])
-        except Exception as e:
-            status["error"] = str(e)
+    """Диалог проверки обновлений с полем прокси."""
+    saved = read_update_proxy()
+    state = {"go": False, "proxy": saved}
 
     def build_ui(root, top):
         top.title("Проверка обновлений")
-        tk.Label(top, text="Проверяю обновления…").pack(pady=20, padx=30)
-        top.close_handler = root.destroy
+
+        tk.Label(
+            top, text=f"Текущая версия: {VERSION}",
+            justify="left",
+        ).pack(pady=(15, 5), padx=15, anchor="w")
+
+        tk.Label(
+            top,
+            text="Прокси для проверки обновлений\n"
+                 "(host:port, пусто — напрямую):",
+            justify="left",
+        ).pack(pady=(5, 5), padx=15, anchor="w")
+
+        entry = ttk.Entry(top, width=30)
+        entry.insert(0, saved)
+        entry.pack(padx=15)
+
+        def on_check(event=None):
+            state["go"] = True
+            state["proxy"] = entry.get().strip()
+            root.destroy()
+
+        def on_cancel(event=None):
+            root.destroy()
+
+        top.close_handler = on_cancel
+
+        frame = tk.Frame(top)
+        frame.pack(pady=15)
+        ttk.Button(frame, text="Проверить", command=on_check).pack(
+            side="left", padx=(0, 10)
+        )
+        ttk.Button(frame, text="Отмена", command=on_cancel).pack(
+            side="left"
+        )
+
+        top.bind("<Return>", on_check)
+        top.bind("<Escape>", on_cancel)
         center_window(top)
+        top.grab_set()
+        entry.focus_set()
 
     run_dialog(build_ui)
+    if not state["go"]:
+        return
+
+    proxy = state["proxy"]
+    write_update_proxy(proxy)
+
+    status = {"text": None, "remote": None, "error": None}
+    try:
+        status["text"] = fetch_remote_script(proxy)
+        status["remote"] = parse_version(status["text"])
+    except Exception as e:
+        status["error"] = str(e)
 
     if status["error"]:
         def build_err(root, top):
@@ -322,7 +394,9 @@ def show_update_check():
             tk.Label(
                 top,
                 text="Не удалось получить данные с GitHub.\n\n"
-                     f"{status['error']}",
+                     f"{status['error']}\n\n"
+                     "Если GitHub недоступен напрямую — укажите прокси "
+                     "в поле проверки обновлений.",
                 justify="left", wraplength=360,
             ).pack(pady=15, padx=20)
             ttk.Button(top, text="Закрыть", command=root.destroy).pack(
