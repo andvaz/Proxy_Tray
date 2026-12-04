@@ -58,7 +58,7 @@ user32.DefWindowProcW.argtypes = (
 )
 
 TIP = "Proxy Tray: клик — вкл/выкл, правый клик — меню"
-VERSION = "1.2"
+VERSION = "1.2.2"
 AUTHOR = "Andrey Vazanov"
 ABOUT_TEXT = (
     "Небольшая утилита для быстрого включения и выключения "
