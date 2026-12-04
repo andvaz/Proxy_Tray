@@ -8,12 +8,9 @@
 
 import ctypes
 import os
-import re
-import sys
 import tempfile
 import threading
 import tkinter as tk
-import urllib.request
 import winreg
 from ctypes import wintypes
 from tkinter import ttk
@@ -21,11 +18,6 @@ from tkinter import ttk
 from PIL import Image, ImageDraw
 
 KEY = r"Software\Microsoft\Windows\CurrentVersion\Internet Settings"
-
-# === ОБНОВЛЕНИЯ: укажите свой репозиторий ===
-GITHUB_RAW_URL = (
-    "https://raw.githubusercontent.com/andvaz/Proxy_Tray/main/proxy_tray.py"
-)
 
 # Настройки самой программы (переживают самообновление файла)
 UPDATE_PROXY_REGKEY = r"Software\ProxyTray"
@@ -58,7 +50,7 @@ user32.DefWindowProcW.argtypes = (
 )
 
 TIP = "Proxy Tray: клик — вкл/выкл, правый клик — меню"
-VERSION = "1.2.2"
+VERSION = "1.3"
 AUTHOR = "Andrey Vazanov"
 ABOUT_TEXT = (
     "Небольшая утилита для быстрого включения и выключения "
@@ -280,215 +272,6 @@ def show_about():
     run_dialog(build_ui)
 
 
-# ======================== ОБНОВЛЕНИЯ ========================
-
-def version_tuple(v):
-    try:
-        return tuple(int(x) for x in v.split("."))
-    except (ValueError, AttributeError):
-        return (0,)
-
-
-def fetch_remote_script(proxy=""):
-    """Скачивает файл с GitHub. Прокси задаётся явно и не зависит
-    от системных настроек: пустая строка — прямое соединение."""
-    if proxy:
-        url = proxy if "://" in proxy else "http://" + proxy
-        handler = urllib.request.ProxyHandler({"http": url, "https": url})
-    else:
-        handler = urllib.request.ProxyHandler({})
-    opener = urllib.request.build_opener(handler)
-    req = urllib.request.Request(
-        GITHUB_RAW_URL, headers={"User-Agent": "ProxyTray-Updater"}
-    )
-    with opener.open(req, timeout=10) as r:
-        return r.read().decode("utf-8")
-
-
-def parse_version(text):
-    m = re.search(r'^VERSION\s*=\s*"([^"]+)"', text, re.M)
-    return m.group(1) if m else None
-
-
-def script_path():
-    return os.path.abspath(sys.argv[0])
-
-
-def do_update(new_text):
-    """Сохраняет новую версию на место текущего файла и перезапускается."""
-    tmp = script_path() + ".new"
-    with open(tmp, "w", encoding="utf-8") as f:
-        f.write(new_text)
-    os.replace(tmp, script_path())
-    notify(NIM_DELETE, None)
-    os.execl(sys.executable, sys.executable, script_path())
-
-
-def show_update_check():
-    """Диалог проверки обновлений с полем прокси."""
-    saved = read_update_proxy()
-    state = {"go": False, "proxy": saved}
-
-    def build_ui(root, top):
-        top.title("Проверка обновлений")
-
-        tk.Label(
-            top, text=f"Текущая версия: {VERSION}",
-            justify="left",
-        ).pack(pady=(15, 5), padx=15, anchor="w")
-
-        tk.Label(
-            top,
-            text="Прокси для проверки обновлений\n"
-                 "(host:port, пусто — напрямую):",
-            justify="left",
-        ).pack(pady=(5, 5), padx=15, anchor="w")
-
-        entry = ttk.Entry(top, width=30)
-        entry.insert(0, saved)
-        entry.pack(padx=15)
-
-        def on_check(event=None):
-            state["go"] = True
-            state["proxy"] = entry.get().strip()
-            root.destroy()
-
-        def on_cancel(event=None):
-            root.destroy()
-
-        top.close_handler = on_cancel
-
-        frame = tk.Frame(top)
-        frame.pack(pady=15)
-        ttk.Button(frame, text="Проверить", command=on_check).pack(
-            side="left", padx=(0, 10)
-        )
-        ttk.Button(frame, text="Отмена", command=on_cancel).pack(
-            side="left"
-        )
-
-        top.bind("<Return>", on_check)
-        top.bind("<Escape>", on_cancel)
-        center_window(top)
-        top.grab_set()
-        entry.focus_set()
-
-    run_dialog(build_ui)
-    if not state["go"]:
-        return
-
-    proxy = state["proxy"]
-    write_update_proxy(proxy)
-
-    status = {"text": None, "remote": None, "error": None}
-    try:
-        status["text"] = fetch_remote_script(proxy)
-        status["remote"] = parse_version(status["text"])
-    except Exception as e:
-        status["error"] = str(e)
-
-    if status["error"]:
-        def build_err(root, top):
-            top.title("Обновление")
-            tk.Label(
-                top,
-                text="Не удалось получить данные с GitHub.\n\n"
-                     f"{status['error']}\n\n"
-                     "Если GitHub недоступен напрямую — укажите прокси "
-                     "в поле проверки обновлений.",
-                justify="left", wraplength=360,
-            ).pack(pady=15, padx=20)
-            ttk.Button(top, text="Закрыть", command=root.destroy).pack(
-                pady=(0, 15)
-            )
-            top.close_handler = root.destroy
-            center_window(top)
-        run_dialog(build_err)
-        return
-
-    remote = status["remote"]
-    if not remote:
-        def build_bad(root, top):
-            top.title("Обновление")
-            tk.Label(
-                top, text="Не удалось прочитать версию из файла на GitHub.",
-                justify="left",
-            ).pack(pady=15, padx=20)
-            ttk.Button(top, text="Закрыть", command=root.destroy).pack(
-                pady=(0, 15)
-            )
-            top.close_handler = root.destroy
-            center_window(top)
-        run_dialog(build_bad)
-        return
-
-    newer = version_tuple(remote) > version_tuple(VERSION)
-
-    def build_result(root, top):
-        top.title("Проверка обновлений")
-        if newer:
-            tk.Label(
-                top,
-                text=f"Доступна новая версия.\n\n"
-                     f"Текущая: {VERSION}\n"
-                     f"На GitHub: {remote}\n\n"
-                     f"Обновить файл\n{script_path()}?",
-                justify="left", wraplength=380,
-            ).pack(pady=15, padx=20)
-
-            def on_update():
-                root.destroy()
-
-            try:
-                # ... ваш код загрузки/обновления ...
-                pass
-            except OSError as e:
-                # Используем e сразу здесь, внутри except
-                error_text = f"{e}\n\n"
-
-                # Создаем окно ошибки
-                r2 = tk.Tk()
-                r2.title("Ошибка")
-                t2 = ttk.Frame(r2)
-                t2.pack(padx=20, pady=20)
-
-                ttk.Label(t2, text=error_text, justify="left").pack(anchor="w")
-
-                # Исправляем длину строки: создаем кнопку отдельно
-                btn_close = ttk.Button(t2, text="Закрыть", command=r2.destroy)
-                btn_close.pack(pady=(20, 0))
-
-                r2.mainloop()
-
-            frame = tk.Frame(top)
-            frame.pack(pady=(0, 15))
-            ttk.Button(frame, text="Обновить", command=on_update).pack(
-                side="left", padx=(0, 10)
-            )
-            ttk.Button(frame, text="Отмена", command=root.destroy).pack(
-                side="left"
-            )
-            top.bind("<Escape>", lambda e: root.destroy())
-            top.close_handler = root.destroy
-        else:
-            tk.Label(
-                top,
-                text=f"У вас последняя версия: {VERSION}.",
-                justify="left",
-            ).pack(pady=20, padx=25)
-            ttk.Button(top, text="Закрыть", command=root.destroy).pack(
-                pady=(0, 15)
-            )
-            top.bind("<Return>", lambda e: root.destroy())
-            top.close_handler = root.destroy
-        center_window(top)
-        top.grab_set()
-
-    run_dialog(build_result)
-
-# ====================== КОНЕЦ БЛОКА ОБНОВЛЕНИЙ ======================
-
-
 def make_hicon(color):
     img = Image.new("RGB", (32, 32), color)
     ImageDraw.Draw(img).ellipse([6, 6, 26, 26], fill="white")
@@ -519,7 +302,6 @@ def show_menu():
     user32.AppendMenuW(menu, MF_STRING, 1, "Включить/выключить прокси")
     user32.AppendMenuW(menu, MF_STRING, 2, "Сменить адрес и порт")
     user32.AppendMenuW(menu, MF_SEPARATOR, 0, "")
-    user32.AppendMenuW(menu, MF_STRING, 5, "Проверить обновления")
     user32.AppendMenuW(menu, MF_STRING, 4, "О программе")
     user32.AppendMenuW(menu, MF_STRING, 3, "Выход")
     user32.SetMenuDefaultItem(menu, 0, True)
@@ -536,8 +318,6 @@ def show_menu():
         on_toggle()
     elif cmd == 2:
         on_change()
-    elif cmd == 5:
-        show_update_check()
     elif cmd == 4:
         show_about()
     elif cmd == 3:
