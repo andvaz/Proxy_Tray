@@ -24,8 +24,7 @@ KEY = r"Software\Microsoft\Windows\CurrentVersion\Internet Settings"
 
 # === ОБНОВЛЕНИЯ: укажите свой репозиторий ===
 GITHUB_RAW_URL = (
-    "https://raw.githubusercontent.com/andvaz/Proxy_Tray"
-    "main/proxy_tray.py"
+    "https://raw.githubusercontent.com/andvaz/Proxy_Tray/main/proxy_tray.py"
 )
 
 # Настройки самой программы (переживают самообновление файла)
@@ -439,24 +438,27 @@ def show_update_check():
 
             def on_update():
                 root.destroy()
-                try:
-                    do_update(status["text"])
-                except OSError as e:
-                    def build_fail(r2, t2):
-                        t2.title("Обновление")
-                        tk.Label(
-                            t2,
-                            text="Не удалось заменить файл:\n"
-                                 f"{e}\n\n"
-                                 "Закройте экземпляры программы и повторите.",
-                            justify="left", wraplength=360,
-                        ).pack(pady=15, padx=20)
-                        ttk.Button(t2, text="Закрыть", command=r2.destroy).pack(
-                            pady=(0, 15)
-                        )
-                        t2.close_handler = r2.destroy
-                        center_window(t2)
-                    run_dialog(build_fail)
+
+            try:
+                # ... ваш код загрузки/обновления ...
+                pass
+            except OSError as e:
+                # Используем e сразу здесь, внутри except
+                error_text = f"{e}\n\n"
+
+                # Создаем окно ошибки
+                r2 = tk.Tk()
+                r2.title("Ошибка")
+                t2 = ttk.Frame(r2)
+                t2.pack(padx=20, pady=20)
+
+                ttk.Label(t2, text=error_text, justify="left").pack(anchor="w")
+
+                # Исправляем длину строки: создаем кнопку отдельно
+                btn_close = ttk.Button(t2, text="Закрыть", command=r2.destroy)
+                btn_close.pack(pady=(20, 0))
+
+                r2.mainloop()
 
             frame = tk.Frame(top)
             frame.pack(pady=(0, 15))
