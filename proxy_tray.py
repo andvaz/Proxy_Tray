@@ -5,7 +5,6 @@
 #
 #  Copyright 2026 Andrey Vazanov
 
-
 import ctypes
 import os
 import tempfile
@@ -18,16 +17,20 @@ from tkinter import ttk
 from PIL import Image, ImageDraw
 
 KEY = r"Software\Microsoft\Windows\CurrentVersion\Internet Settings"
-
-# Настройки самой программы (переживают самообновление файла)
 UPDATE_PROXY_REGKEY = r"Software\ProxyTray"
+MUTEX_NAME = "Local\\ProxyTray_SingleInstance_Mutex"
+ERROR_ALREADY_EXISTS = 183
 
 WM_APP_TRAY = 0x8000
 WM_NULL = 0x0000
 WM_CLOSE = 0x0010
 WM_DESTROY = 0x0002
+WM_TIMER = 0x0113
 WM_LBUTTONUP = 0x0202
 WM_RBUTTONUP = 0x0205
+
+TIMER_ID = 1
+TIMER_INTERVAL_MS = 2000
 
 NIM_ADD, NIM_MODIFY, NIM_DELETE = 0, 1, 2
 NIF_MESSAGE, NIF_ICON, NIF_TIP = 1, 2, 4
@@ -44,9 +47,19 @@ WNDPROC = ctypes.WINFUNCTYPE(
     LRESULT, wintypes.HWND, wintypes.UINT,
     wintypes.WPARAM, wintypes.LPARAM,
 )
+
 user32.DefWindowProcW.restype = LRESULT
 user32.DefWindowProcW.argtypes = (
     wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM,
+)
+user32.LoadImageW.restype = wintypes.HANDLE
+user32.LoadImageW.argtypes = (
+    wintypes.HINSTANCE, wintypes.LPCWSTR, wintypes.UINT,
+    ctypes.c_int, ctypes.c_int, wintypes.UINT,
+)
+kernel32.CreateMutexW.restype = wintypes.HANDLE
+kernel32.CreateMutexW.argtypes = (
+    wintypes.LPVOID, wintypes.BOOL, wintypes.LPCWSTR,
 )
 
 TIP = "Proxy Tray: клик — вкл/выкл, правый клик — меню"
@@ -69,6 +82,9 @@ ABOUT_TEXT = (
 hwnd = None
 ICON_ON = ICON_OFF = None
 TASKBAR_CREATED = 0
+_wndproc_ref = None
+_mutex_handle = None
+_last_state = None
 
 
 class WNDCLASSW(ctypes.Structure):
@@ -79,7 +95,7 @@ class WNDCLASSW(ctypes.Structure):
         ("cbWndExtra", ctypes.c_int),
         ("hInstance", wintypes.HINSTANCE),
         ("hIcon", wintypes.HICON),
-        ("hCursor", ctypes.c_void_p),
+        ("hCursor", wintypes.HANDLE),
         ("hbrBackground", wintypes.HBRUSH),
         ("lpszMenuName", wintypes.LPCWSTR),
         ("lpszClassName", wintypes.LPCWSTR),
@@ -109,6 +125,18 @@ class NOTIFYICONDATAW(ctypes.Structure):
     ]
 
 
+def ensure_single_instance():
+    global _mutex_handle
+    handle = kernel32.CreateMutexW(None, False, MUTEX_NAME)
+    if not handle:
+        return True
+    if kernel32.GetLastError() == ERROR_ALREADY_EXISTS:
+        kernel32.CloseHandle(handle)
+        return False
+    _mutex_handle = handle
+    return True
+
+
 def refresh():
     wininet = ctypes.WinDLL("wininet")
     wininet.InternetSetOptionW(None, 39, None, 0)  # SETTINGS_CHANGED
@@ -116,45 +144,32 @@ def refresh():
 
 
 def read_proxy():
-    with winreg.OpenKey(winreg.HKEY_CURRENT_USER, KEY) as k:
-        try:
-            enabled = winreg.QueryValueEx(k, "ProxyEnable")[0]
-            server = winreg.QueryValueEx(k, "ProxyServer")[0]
-        except OSError:
-            return 0, ""
-        return enabled, server
+    try:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, KEY) as k:
+            try:
+                enabled = bool(winreg.QueryValueEx(k, "ProxyEnable")[0])
+            except OSError:
+                enabled = False
+            try:
+                server = str(winreg.QueryValueEx(k, "ProxyServer")[0] or "")
+            except OSError:
+                server = ""
+            return enabled, server
+    except OSError:
+        return False, ""
 
 
 def write_proxy(host, port, enabled):
     with winreg.OpenKey(
         winreg.HKEY_CURRENT_USER, KEY, 0, winreg.KEY_SET_VALUE
     ) as k:
-        winreg.SetValueEx(k, "ProxyServer", 0, winreg.REG_SZ, f"{host}:{port}")
-        winreg.SetValueEx(k, "ProxyEnable", 0, winreg.REG_DWORD, enabled)
+        if host and port:
+            winreg.SetValueEx(k, "ProxyServer", 0, winreg.REG_SZ, f"{host}:{port}")
+        winreg.SetValueEx(k, "ProxyEnable", 0, winreg.REG_DWORD, 1 if enabled else 0)
     refresh()
 
 
-def read_update_proxy():
-    try:
-        with winreg.OpenKey(
-            winreg.HKEY_CURRENT_USER, UPDATE_PROXY_REGKEY
-        ) as k:
-            return winreg.QueryValueEx(k, "UpdateProxy")[0]
-    except OSError:
-        return ""
-
-
-def write_update_proxy(value):
-    with winreg.CreateKey(
-        winreg.HKEY_CURRENT_USER, UPDATE_PROXY_REGKEY
-    ) as k:
-        winreg.SetValueEx(k, "UpdateProxy", 0, winreg.REG_SZ, value)
-
-
 def run_dialog(build_ui):
-    """Открывает диалог в отдельном потоке, чтобы не мешать циклу
-    сообщений иконки. build_ui(root, top) создаёт содержимое."""
-
     def worker():
         root = tk.Tk()
         root.withdraw()
@@ -178,25 +193,17 @@ def center_window(top):
 
 
 def ask_host_port_combined(current_host, current_port):
-    """
-    Одно окно с двумя полями: Адрес и Порт.
-    Возвращает (host, port) или (None, None), если отменили.
-    """
     result = {"host": None, "port": None}
 
     def build_ui(root, top):
         top.title("Настройки прокси")
 
-        tk.Label(top, text="Адрес прокси:").pack(
-            pady=(15, 5), padx=15, anchor="w"
-        )
+        tk.Label(top, text="Адрес прокси:").pack(pady=(15, 5), padx=15, anchor="w")
         entry_host = ttk.Entry(top, width=30)
         entry_host.insert(0, current_host)
         entry_host.pack(padx=15)
 
-        tk.Label(top, text="Порт прокси:").pack(
-            pady=(10, 5), padx=15, anchor="w"
-        )
+        tk.Label(top, text="Порт прокси:").pack(pady=(10, 5), padx=15, anchor="w")
         entry_port = ttk.Entry(top, width=30)
         entry_port.insert(0, current_port)
         entry_port.pack(padx=15)
@@ -213,12 +220,8 @@ def ask_host_port_combined(current_host, current_port):
             root.destroy()
 
         top.close_handler = on_cancel
-        ttk.Button(frame_buttons, text="OK", command=on_ok).pack(
-            side="left", padx=(0, 10)
-        )
-        ttk.Button(frame_buttons, text="Отмена", command=on_cancel).pack(
-            side="left"
-        )
+        ttk.Button(frame_buttons, text="OK", command=on_ok).pack(side="left", padx=(0, 10))
+        ttk.Button(frame_buttons, text="Отмена", command=on_cancel).pack(side="left")
 
         top.bind("<Return>", on_ok)
         top.bind("<Escape>", on_cancel)
@@ -237,7 +240,6 @@ def _png_to_temp(img):
 
 
 def show_about():
-    """Окно «О программе»."""
     enabled, _ = read_proxy()
 
     def build_ui(root, top):
@@ -250,18 +252,9 @@ def show_about():
         label_icon.image = photo
         label_icon.pack(pady=(15, 5))
 
-        tk.Label(
-            top, text=f"Proxy Tray {VERSION}",
-            font=("", 12, "bold"),
-        ).pack(pady=(0, 10))
-
-        tk.Label(top, text=ABOUT_TEXT, justify="left", wraplength=380).pack(
-            padx=20
-        )
-
-        ttk.Button(top, text="Закрыть", command=root.destroy).pack(
-            pady=(15, 15)
-        )
+        tk.Label(top, text=f"Proxy Tray {VERSION}", font=("", 12, "bold")).pack(pady=(0, 10))
+        tk.Label(top, text=ABOUT_TEXT, justify="left", wraplength=380).pack(padx=20)
+        ttk.Button(top, text="Закрыть", command=root.destroy).pack(pady=(15, 15))
 
         top.bind("<Return>", lambda e: root.destroy())
         top.bind("<Escape>", lambda e: root.destroy())
@@ -287,14 +280,18 @@ def notify(cmd, hicon):
     data.uID = 1
     data.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP
     data.uCallbackMessage = WM_APP_TRAY
-    data.hIcon = hicon
+    data.hIcon = hicon or 0
     data.szTip = TIP
     shell32.Shell_NotifyIconW(cmd, ctypes.byref(data))
 
 
-def update_tray():
+def update_tray(cmd=NIM_MODIFY, force=False):
+    global _last_state
     enabled, _ = read_proxy()
-    notify(NIM_MODIFY, ICON_ON if enabled else ICON_OFF)
+    if not force and cmd == NIM_MODIFY and enabled == _last_state:
+        return
+    _last_state = enabled
+    notify(cmd, ICON_ON if enabled else ICON_OFF)
 
 
 def show_menu():
@@ -326,41 +323,46 @@ def show_menu():
 
 def on_toggle():
     enabled, server = read_proxy()
-    if not enabled and not server:
-        host, port = ask_host_port_combined("127.0.0.1", "8080")
+    host, _, port = server.partition(":")
+    if not enabled and (not host or not port):
+        host, port = ask_host_port_combined(host or "127.0.0.1", port or "8080")
         if not host or not port:
             return
-        write_proxy(host, port, 1)
+        write_proxy(host, port, True)
     else:
-        host, _, port = server.partition(":")
-        write_proxy(host, port, 0 if enabled else 1)
-    update_tray()
+        write_proxy(host, port, not enabled)
+    update_tray(force=True)
 
 
 def on_change():
     _, server = read_proxy()
     host, _, port = server.partition(":")
-    if not host:
-        host = "127.0.0.1"
-    if not port:
-        port = "8080"
+    host = host or "127.0.0.1"
+    port = port or "8080"
 
     new_host, new_port = ask_host_port_combined(host, port)
     if not new_host or not new_port:
         return
-    write_proxy(new_host, new_port, 1)
-    update_tray()
+    write_proxy(new_host, new_port, True)
+    update_tray(force=True)
 
 
 def wnd_proc(h, msg, wparam, lparam):
     if msg == WM_APP_TRAY:
-        if (lparam & 0xFFFF) in (WM_LBUTTONUP, WM_RBUTTONUP):
+        event = lparam & 0xFFFF
+        if event == WM_LBUTTONUP:
+            on_toggle()
+        elif event == WM_RBUTTONUP:
             show_menu()
         return 0
     if msg == TASKBAR_CREATED:
+        update_tray(cmd=NIM_ADD, force=True)
+        return 0
+    if msg == WM_TIMER and wparam == TIMER_ID:
         update_tray()
         return 0
     if msg == WM_CLOSE:
+        user32.KillTimer(h, TIMER_ID)
         user32.DestroyWindow(h)
         return 0
     if msg == WM_DESTROY:
@@ -371,15 +373,19 @@ def wnd_proc(h, msg, wparam, lparam):
 
 
 def main():
-    global hwnd, ICON_ON, ICON_OFF, TASKBAR_CREATED
+    global hwnd, ICON_ON, ICON_OFF, TASKBAR_CREATED, _wndproc_ref
+
+    if not ensure_single_instance():
+        return
+
     ICON_ON = make_hicon("green")
     ICON_OFF = make_hicon("gray")
     TASKBAR_CREATED = user32.RegisterWindowMessageW("TaskbarCreated")
 
-    proc = WNDPROC(wnd_proc)
+    _wndproc_ref = WNDPROC(wnd_proc)
     hinst = kernel32.GetModuleHandleW(None)
     wc = WNDCLASSW()
-    wc.lpfnWndProc = proc
+    wc.lpfnWndProc = _wndproc_ref
     wc.hInstance = hinst
     wc.lpszClassName = "ProxyTrayWnd"
     user32.RegisterClassW(ctypes.byref(wc))
@@ -388,8 +394,8 @@ def main():
         0, wc.lpszClassName, "Proxy Tray",
         0, 0, 0, 0, 0, None, None, hinst, None,
     )
-    enabled, _ = read_proxy()
-    notify(NIM_ADD, ICON_ON if enabled else ICON_OFF)
+    update_tray(cmd=NIM_ADD, force=True)
+    user32.SetTimer(hwnd, TIMER_ID, TIMER_INTERVAL_MS, None)
 
     msg = wintypes.MSG()
     while user32.GetMessageW(ctypes.byref(msg), None, 0, 0) > 0:
@@ -397,4 +403,5 @@ def main():
         user32.DispatchMessageW(ctypes.byref(msg))
 
 
-main()
+if __name__ == "__main__":
+    main()
